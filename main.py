@@ -96,7 +96,9 @@ TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME")
 # Check if a string session exists in environment, otherwise use file-based session
 SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING")
 
-mcp = FastMCP("telegram")
+MCP_HOST = os.getenv("MCP_HOST", "0.0.0.0")
+MCP_PORT = int(os.getenv("MCP_PORT", "8022"))
+mcp = FastMCP("telegram", host=MCP_HOST, port=MCP_PORT)
 
 if SESSION_STRING:
     # Use the string session if available
@@ -4758,16 +4760,16 @@ async def _main() -> None:
     try:
         # Start the Telethon client non-interactively
         print("Starting Telegram client...", file=sys.stderr)
-        await client.start()
+        await client.connect()
 
-        # Warm entity cache — StringSession has no persistent cache,
-        # so fetch all dialogs once to populate it
-        print("Warming entity cache...")
-        await client.get_dialogs()
+        # warm the entity cache in the background so MCP handshake is not blocked.
+        # resolve_entity() already falls back to get_dialogs() on cache miss,
+        # so tools work even if warming hasn't finished yet.
+        asyncio.create_task(client.get_dialogs())
 
-        print("Telegram client started. Running MCP server...")
+        print("Telegram client started. Running MCP server...", file=sys.stderr)
         # Use the asynchronous entrypoint instead of mcp.run()
-        await mcp.run_stdio_async()
+        await mcp.run_sse_async()
     except Exception as e:
         print(f"Error starting client: {e}", file=sys.stderr)
         if isinstance(e, sqlite3.OperationalError) and "database is locked" in str(e):

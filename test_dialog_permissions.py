@@ -1,3 +1,4 @@
+import asyncio
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -120,7 +121,11 @@ async def test_mcp_lists_all_chat_types_and_only_reads_enabled_slow_mode(monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wait_error", [errors.FloodWaitError, TimeoutError])
+@pytest.mark.parametrize(
+    "wait_error",
+    [errors.FloodWaitError, TimeoutError, None],
+    ids=["flood-wait", "rpc-timeout", "wait-for-timeout"],
+)
 async def test_mcp_keeps_all_rights_when_slow_mode_reads_stop(monkeypatch, wait_error):
     dialogs = []
     for index in range(151):
@@ -144,7 +149,9 @@ async def test_mcp_keeps_all_rights_when_slow_mode_reads_stop(monkeypatch, wait_
             if self.calls == 149:
                 if wait_error is errors.FloodWaitError:
                     raise wait_error(request=request, capture=120)
-                raise wait_error()
+                if wait_error is not None:
+                    raise wait_error()
+                await asyncio.sleep(6)
             return SimpleNamespace(full_chat=SimpleNamespace(slowmode_seconds=30))
 
     client = RateLimitedClient()

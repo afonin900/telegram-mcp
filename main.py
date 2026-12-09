@@ -1438,11 +1438,15 @@ async def get_dialog_permissions() -> List[Dict[str, Any]]:
                 try:
                     # Telethon 1.42 ignores the per-call flood_sleep_threshold override.
                     # Permit short waits and bound the read without changing the shared client.
-                    async with asyncio.timeout(min(5, time_left)):
-                        details = await client(
-                            functions.channels.GetFullChannelRequest(dialog.input_entity)
-                        )
-                except (telethon.errors.rpcerrorlist.FloodWaitError, TimeoutError):
+                    details = await asyncio.wait_for(
+                        client(functions.channels.GetFullChannelRequest(dialog.input_entity)),
+                        timeout=min(5, time_left),
+                    )
+                except (
+                    telethon.errors.rpcerrorlist.FloodWaitError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                ):
                     details_rate_limited = True
                 except telethon.errors.rpcerrorlist.ChannelPrivateError:
                     inaccessible = True

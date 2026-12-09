@@ -1409,18 +1409,18 @@ async def get_dialog_permissions() -> List[Dict[str, Any]]:
 
     can_send is yes if regular posting is allowed, no if the account cannot post,
     and admin_only if it can post only through its current admin or owner rights.
-    slowmode_seconds is the configured interval (0 if off, null if unavailable).
+    slowmode_seconds is the configured interval (0 if off, null if unavailable or rate-limited).
     This is a dialog-level estimate. Topic restrictions and cooldowns are outside its scope.
     """
+    dialogs = await client.get_dialogs()
     results = []
     now = time.time()
-    for dialog in await client.get_dialogs():
+    details_deadline = time.monotonic() + 30
+    details_rate_limited = False
+    for dialog in dialogs:
         entity = dialog.entity
         if not isinstance(entity, (Chat, Channel, types.ChatForbidden, types.ChannelForbidden)):
             continue
-        if isinstance(entity, Channel) and entity.min:
-            entity = await client.get_entity(dialog.input_entity)
-
         admin = getattr(entity, "admin_rights", None)
         defaults = getattr(entity, "default_banned_rights", None)
         inaccessible = isinstance(entity, (types.ChatForbidden, types.ChannelForbidden))
@@ -1432,14 +1432,23 @@ async def get_dialog_permissions() -> List[Dict[str, Any]]:
         can_send = "no" if inaccessible else _dialog_can_send(entity, now)
         slowmode_seconds = None if isinstance(entity, types.ChannelForbidden) else 0
         if isinstance(entity, Channel) and entity.slowmode_enabled:
-            try:
-                details = await client(functions.channels.GetFullChannelRequest(dialog.input_entity))
-            except telethon.errors.rpcerrorlist.ChannelPrivateError:
-                inaccessible = True
-                can_send = "no"
-                slowmode_seconds = None
-            else:
-                slowmode_seconds = details.full_chat.slowmode_seconds
+            slowmode_seconds = None
+            time_left = details_deadline - time.monotonic()
+            if not details_rate_limited and time_left > 0:
+                try:
+                    # Telethon 1.42 ignores the per-call flood_sleep_threshold override.
+                    # Permit short waits and bound the read without changing the shared client.
+                    async with asyncio.timeout(min(5, time_left)):
+                        details = await client(
+                            functions.channels.GetFullChannelRequest(dialog.input_entity)
+                        )
+                except (telethon.errors.rpcerrorlist.FloodWaitError, TimeoutError):
+                    details_rate_limited = True
+                except telethon.errors.rpcerrorlist.ChannelPrivateError:
+                    inaccessible = True
+                    can_send = "no"
+                else:
+                    slowmode_seconds = details.full_chat.slowmode_seconds
 
         results.append(
             {

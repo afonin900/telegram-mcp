@@ -4,7 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from telethon import functions, types, utils
+from telethon import TelegramClient, errors, functions, types, utils
+from telethon.sessions import MemorySession
 
 os.environ.setdefault("TELEGRAM_API_ID", "12345")
 os.environ.setdefault("TELEGRAM_API_HASH", "dummy_hash")
@@ -116,3 +117,71 @@ async def test_mcp_lists_all_chat_types_and_only_reads_enabled_slow_mode(monkeyp
     assert structured["result"][3]["default_banned_rights"] is None
     client.get_dialogs.assert_awaited_once_with()
     client.read_channel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_error", [errors.FloodWaitError, TimeoutError])
+async def test_mcp_keeps_all_rights_when_slow_mode_reads_stop(monkeypatch, wait_error):
+    dialogs = []
+    for index in range(151):
+        entity = channel(megagroup=True, slowmode_enabled=index < 150)
+        entity.id += index
+        dialogs.append(
+            SimpleNamespace(
+                entity=entity,
+                id=utils.get_peer_id(entity),
+                input_entity=utils.get_input_peer(entity),
+            )
+        )
+
+    class RateLimitedClient:
+        get_dialogs = AsyncMock(return_value=dialogs)
+        calls = 0
+
+        async def __call__(self, request):
+            assert isinstance(request, functions.channels.GetFullChannelRequest)
+            self.calls += 1
+            if self.calls == 149:
+                if wait_error is errors.FloodWaitError:
+                    raise wait_error(request=request, capture=120)
+                raise wait_error()
+            return SimpleNamespace(full_chat=SimpleNamespace(slowmode_seconds=30))
+
+    client = RateLimitedClient()
+    monkeypatch.setattr(main, "client", client)
+    _, structured = await main.mcp.call_tool("get_dialog_permissions", {})
+    rows = structured["result"]
+    assert [row["id"] for row in rows] == [dialog.id for dialog in dialogs]
+    assert all(row["can_send"] == "yes" for row in rows)
+    assert [row["slowmode_seconds"] for row in rows] == [30] * 148 + [None, None, 0]
+    assert client.calls == 149
+
+
+@pytest.mark.asyncio
+async def test_native_telethon_dialog_building_rejects_min_channels_before_tool_loop(monkeypatch):
+    incomplete = channel(megagroup=True, min=True)
+    bare_dialog = types.Dialog(
+        peer=types.PeerChannel(incomplete.id),
+        top_message=0,
+        read_inbox_max_id=0,
+        read_outbox_max_id=0,
+        unread_count=0,
+        unread_mentions_count=0,
+        unread_reactions_count=0,
+        notify_settings=types.PeerNotifySettings(),
+    )
+    requests = []
+
+    class LocalClient(TelegramClient):
+        async def __call__(self, request):
+            requests.append(request)
+            return types.messages.Dialogs(
+                dialogs=[bare_dialog], messages=[], chats=[incomplete], users=[]
+            )
+
+    client = LocalClient(MemorySession(), 12345, "dummy_hash")
+    monkeypatch.setattr(main, "client", client)
+    with pytest.raises(TypeError, match="Channel without access_hash or min info"):
+        await main.get_dialog_permissions()
+    assert len(requests) == 1
+    assert isinstance(requests[0], functions.messages.GetDialogsRequest)

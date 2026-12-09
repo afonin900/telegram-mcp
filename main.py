@@ -1371,6 +1371,107 @@ async def list_chats(
         )
 
 
+def _dialog_can_send(entity: Union[Chat, Channel], now: float) -> str:
+    """Classify the account's permission to send plain text at dialog level."""
+    admin = entity.admin_rights
+    if isinstance(entity, Chat):
+        if entity.left or entity.deactivated or entity.migrated_to:
+            return "no"
+    else:
+        if entity.left and (entity.broadcast or entity.join_to_send or not entity.has_link):
+            return "no"
+        if entity.broadcast:
+            can_post = entity.creator or (admin and admin.post_messages)
+            return "admin_only" if can_post else "no"
+        if entity.gigagroup:
+            return "admin_only" if entity.creator or admin else "no"
+
+        personal_ban = entity.banned_rights
+        if personal_ban:
+            expires = personal_ban.until_date
+            active = not expires or expires.timestamp() == 0 or expires.timestamp() > now
+            if active and (
+                personal_ban.view_messages or personal_ban.send_messages or personal_ban.send_plain
+            ):
+                return "no"
+
+    defaults = entity.default_banned_rights
+    if defaults and (defaults.send_messages or defaults.send_plain):
+        return "admin_only" if entity.creator or admin else "no"
+    return "yes"
+
+
+@mcp.tool(
+    annotations=ToolAnnotations(title="Get Dialog Permissions", openWorldHint=True, readOnlyHint=True)
+)
+async def get_dialog_permissions() -> List[Dict[str, Any]]:
+    """Read plain-text posting permissions for all group and channel dialogs, including archived ones.
+
+    can_send is yes if regular posting is allowed, no if the account cannot post,
+    and admin_only if it can post only through its current admin or owner rights.
+    slowmode_seconds is the configured interval (0 if off, null if unavailable or rate-limited).
+    This is a dialog-level estimate. Topic restrictions and cooldowns are outside its scope.
+    """
+    dialogs = await client.get_dialogs()
+    results = []
+    now = time.time()
+    details_deadline = time.monotonic() + 30
+    details_rate_limited = False
+    for dialog in dialogs:
+        entity = dialog.entity
+        if not isinstance(entity, (Chat, Channel, types.ChatForbidden, types.ChannelForbidden)):
+            continue
+        admin = getattr(entity, "admin_rights", None)
+        defaults = getattr(entity, "default_banned_rights", None)
+        inaccessible = isinstance(entity, (types.ChatForbidden, types.ChannelForbidden))
+        chat_type = get_entity_type(entity)
+        if isinstance(entity, types.ChatForbidden):
+            chat_type = "Group (Basic)"
+        elif isinstance(entity, types.ChannelForbidden):
+            chat_type = "Supergroup" if entity.megagroup else "Channel"
+        can_send = "no" if inaccessible else _dialog_can_send(entity, now)
+        slowmode_seconds = None if isinstance(entity, types.ChannelForbidden) else 0
+        if isinstance(entity, Channel) and entity.slowmode_enabled:
+            slowmode_seconds = None
+            time_left = details_deadline - time.monotonic()
+            if not details_rate_limited and time_left > 0:
+                try:
+                    # Telethon 1.42 ignores the per-call flood_sleep_threshold override.
+                    # Permit short waits and bound the read without changing the shared client.
+                    details = await asyncio.wait_for(
+                        client(functions.channels.GetFullChannelRequest(dialog.input_entity)),
+                        timeout=min(5, time_left),
+                    )
+                except (
+                    telethon.errors.rpcerrorlist.FloodWaitError,
+                    asyncio.TimeoutError,
+                    TimeoutError,
+                ):
+                    details_rate_limited = True
+                except telethon.errors.rpcerrorlist.ChannelPrivateError:
+                    inaccessible = True
+                    can_send = "no"
+                else:
+                    slowmode_seconds = details.full_chat.slowmode_seconds
+
+        results.append(
+            {
+                "id": dialog.id,
+                "title": entity.title,
+                "type": chat_type,
+                "admin_rights": admin.to_dict() if admin and not inaccessible else None,
+                "default_banned_rights": (
+                    {"send_messages": bool(defaults and defaults.send_messages)}
+                    if not inaccessible
+                    else None
+                ),
+                "slowmode_seconds": slowmode_seconds,
+                "can_send": can_send,
+            }
+        )
+    return results
+
+
 @mcp.tool(annotations=ToolAnnotations(title="Get Chat", openWorldHint=True, readOnlyHint=True))
 @validate_id("chat_id")
 async def get_chat(chat_id: Union[int, str]) -> str:

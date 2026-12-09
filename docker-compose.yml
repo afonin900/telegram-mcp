@@ -1,20 +1,17 @@
-version: '3.8'
-
 services:
   telegram-mcp:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: telegram-mcp
-    # Load environment variables from a .env file in the same directory
     env_file:
       - .env
-    # Keep stdin open and allocate a pseudo-TTY, crucial for stdio MCP servers
-    stdin_open: true
-    tty: true
-    # Optional: Uncomment the following lines to mount a local directory
-    # for persisting the Telegram session file if NOT using TELEGRAM_SESSION_STRING.
-    # Replace './telegram_sessions' with your desired host path.
-    # volumes:
-    #   - ./telegram_sessions:/app
-    restart: unless-stopped 
+    ports:
+      - "127.0.0.1:8022:8022"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider --timeout=3 http://127.0.0.1:8022/sse || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
